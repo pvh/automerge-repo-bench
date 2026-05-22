@@ -1,0 +1,32 @@
+{
+  "name": "automerge-repo-bench",
+  "version": "0.1.0",
+  "description": "Principled, repeatable benchmarks for @automerge/automerge-repo. Decoupled from any particular version so the same bench can be run against many releases and compared.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bench": "vite-node src/cli.ts --",
+    "bench:diff": "vite-node src/diff-cli.ts --",
+    "bench:link": "vite-node scripts/link-local.ts --",
+    "bench:unlink": "vite-node scripts/unlink-local.ts --",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@automerge/automerge": "3.3.0-fragments.1",
+    "@automerge/automerge-repo": "2.6.0-subduction.20",
+    "@automerge/automerge-repo-network-websocket": "2.6.0-subduction.20",
+    "@automerge/automerge-repo-storage-nodefs": "2.6.0-subduction.20",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.9",
+    "@types/ws": "^8.5.10",
+    "typescript": "^5.5.4",
+    "vite-node": "^3.2.4"
+  },
+  "pnpm": {
+    "overrides": {
+      "@automerge/automerge": "3.3.0-fragments.1"
+    }
+  }
+}
