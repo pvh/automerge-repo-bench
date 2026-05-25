@@ -20,6 +20,11 @@ compared directly.
   - `star` — writer + `N` readers on one hub.
   - `line` — writer → relay₁ → relay₂ → ... → reader.
 
+- **Sync engines** (selected with `--sync-modes`)
+  - `classic` — the legacy `CollectionSynchronizer` (WebSocket adapters via `network`). Available on every release.
+  - `subduction` — the subduction sync engine (WebSocket adapters tunneled via `subductionAdapters`). Auto-detected from `initSubduction` on the linked `automerge-repo`; subduction-line releases only.
+  - Each scenario is run once per selected mode and tagged with that mode in the JSON report.
+
 - **Per-scenario metrics** (all reported with `{min, max, mean, median, p95, stdev}`)
   - Wall-clock time per phase + total.
   - Network bytes & messages in/out at every hub/relay.
@@ -37,8 +42,14 @@ pnpm bench --help
 pnpm bench --iterations 1 --warmup 0 \
   --big-bytes 100000 --wide-changes 20 --deep-changes 100
 
-# Full default battery (3 measured iterations + 1 warmup), all 9 scenarios
+# Full default battery (3 measured iterations + 1 warmup), all 9 scenarios.
+# Against a subduction-line release this runs each scenario twice —
+# once under classic sync, once under subduction.
 pnpm bench
+
+# Restrict to one sync engine
+pnpm bench --sync-modes classic
+pnpm bench --sync-modes subduction
 ```
 
 ## Real documents

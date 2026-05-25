@@ -142,8 +142,20 @@ export interface StorageSnapshot {
   liveBytes: number
 }
 
+export interface PrefixBucket {
+  count: number
+  totalBytes: number
+  sizes: number[]
+}
+
 export interface InspectableStorage {
   liveSnapshot(): StorageSnapshot
+  /**
+   * Optional: bucket the current contents by leading key segments.
+   * Only the in-memory adapter implements this today — disk-backed
+   * adapters would need their own walker.
+   */
+  dumpByPrefix?(prefixDepth?: number): Map<string, PrefixBucket>
 }
 
 export const isInspectable = (
@@ -199,6 +211,24 @@ export class CountingStorageAdapter implements StorageAdapterInterface {
     if (isInspectable(this.#inner)) return this.#inner.liveSnapshot()
     return { liveEntries: 0, liveBytes: 0 }
   }
+  dumpByPrefix(
+    prefixDepth?: number
+  ): Map<string, PrefixBucket> | undefined {
+    if (isInspectable(this.#inner) && this.#inner.dumpByPrefix) {
+      return this.#inner.dumpByPrefix(prefixDepth)
+    }
+    return undefined
+  }
+  /**
+   * Expose raw entries for diagnostic tools. Returns `undefined` if
+   * the inner adapter doesn't support iteration (i.e. disk-backed).
+   */
+  rawEntries(): IterableIterator<[string, Uint8Array]> | undefined {
+    const inner = this.#inner as unknown as {
+      entries?: () => IterableIterator<[string, Uint8Array]>
+    }
+    return inner.entries?.()
+  }
 }
 
 /**
@@ -244,6 +274,48 @@ export class InMemoryStorageAdapter implements StorageAdapterInterface {
     let bytes = 0
     for (const v of this.#data.values()) bytes += v.byteLength
     return { liveEntries: this.#data.size, liveBytes: bytes }
+  }
+  /**
+   * Per-prefix breakdown of the current contents. The `prefixDepth`
+   * parameter controls how many leading key segments to group by:
+   * for subduction's `["subduction", "commits", sid, idHex]` shape,
+   * `depth=2` gives one row per record type (commits / blobs /
+   * fragments / fragment-blobs), which is what we want when asking
+   * "where are the bytes actually living?".
+   *
+   * Returns each bucket's count, total bytes, and a copy of the
+   * individual record sizes so the caller can compute medians, p95s,
+   * histograms, etc.
+   */
+  dumpByPrefix(prefixDepth = 2): Map<
+    string,
+    { count: number; totalBytes: number; sizes: number[] }
+  > {
+    const out = new Map<
+      string,
+      { count: number; totalBytes: number; sizes: number[] }
+    >()
+    for (const [k, v] of this.#data) {
+      const parts = k.split("/")
+      const bucket = parts.slice(0, prefixDepth).join("/")
+      let row = out.get(bucket)
+      if (!row) {
+        row = { count: 0, totalBytes: 0, sizes: [] }
+        out.set(bucket, row)
+      }
+      row.count += 1
+      row.totalBytes += v.byteLength
+      row.sizes.push(v.byteLength)
+    }
+    return out
+  }
+  /**
+   * Raw entry iterator for diagnostic tools that need to look at the
+   * stored bytes directly (hex dump, codec sniffing, etc.). Not
+   * intended for hot-path use.
+   */
+  *entries(): IterableIterator<[string, Uint8Array]> {
+    for (const e of this.#data) yield e
   }
 }
 

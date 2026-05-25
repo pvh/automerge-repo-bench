@@ -13,7 +13,11 @@
  */
 
 import { next as Automerge } from "@automerge/automerge"
-import type { DocHandle } from "@automerge/automerge-repo"
+import type {
+  AnyDocumentId,
+  DocHandle,
+  Repo,
+} from "@automerge/automerge-repo"
 import * as fs from "node:fs/promises"
 
 import { InMemoryStorageAdapter, pause } from "./instrumentation.js"
@@ -69,6 +73,34 @@ export const waitForValue = async <T>(
   throw new Error(`waitForValue timed out after ${timeoutMs}ms`)
 }
 
+/**
+ * `Repo.find` that tolerates a transient "unavailable" state.
+ *
+ * Classic sync attaches the reader to a hub that already holds — or
+ * can immediately request — the writer's state, so a freshly-created
+ * doc resolves on first lookup. Subduction announces docs by pushing
+ * commits from the writer's local store: if a reader queries before
+ * that push has reached the hub, the source briefly reports
+ * "unavailable", which is enough to make plain `repo.find()` reject.
+ * Polling `findWithProgress` instead keeps us in the state machine
+ * until the doc actually arrives (or a real timeout fires).
+ */
+export const findWhenReady = async <T>(
+  repo: Repo,
+  url: AnyDocumentId,
+  timeoutMs = 60_000,
+  intervalMs = 50
+): Promise<DocHandle<T>> => {
+  const progress = repo.findWithProgress<T>(url)
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const s = progress.peek()
+    if (s.state === "ready") return s.handle
+    await pause(intervalMs)
+  }
+  throw new Error(`findWhenReady(${url}) timed out after ${timeoutMs}ms`)
+}
+
 // ── Workload: bigCommit ────────────────────────────────────────────────
 
 export interface BigCommitConfig {
@@ -97,9 +129,16 @@ export const bigCommitWorkload = (cfg: BigCommitConfig): Workload => ({
     })
     phases.writeApply = performance.now() - tCreate0
 
+    // Drain the writer's debounced save before the readers' find calls
+    // race subduction's first sync. In classic sync this is a near
+    // no-op (sync messages flow inline); in subduction it bounds the
+    // window during which a reader could see an empty/announce-only
+    // version of the doc and would have to fall back on heal-sync.
+    await writer.repo.flush()
+
     const tProp0 = performance.now()
     const readerHandles = await Promise.all(
-      readers.map(r => r.repo.find<Doc>(handle.url))
+      readers.map(r => findWhenReady<Doc>(r.repo, handle.url, 5 * 60_000))
     )
     await Promise.all(
       readerHandles.map(rh =>
@@ -146,7 +185,9 @@ export const wideCollabWorkload = (cfg: WideCollabConfig): Workload => ({
     const writers: ClientNode[] = [writer]
     const writerHub = servers[0].url
     for (let i = 1; i < writerCount; i++) {
-      writers.push(startClientNode(`writer${i}`, writerHub))
+      writers.push(
+        startClientNode(`writer${i}`, writerHub, undefined, topology.syncMode)
+      )
     }
 
     const phases: Record<string, number> = {}
@@ -162,11 +203,13 @@ export const wideCollabWorkload = (cfg: WideCollabConfig): Workload => ({
     const writerHandles = [
       seedHandle,
       ...(await Promise.all(
-        writers.slice(1).map(w => w.repo.find<Doc>(seedHandle.url))
+        writers
+          .slice(1)
+          .map(w => findWhenReady<Doc>(w.repo, seedHandle.url, 5 * 60_000))
       )),
     ]
     const readerHandles = await Promise.all(
-      readers.map(r => r.repo.find<Doc>(seedHandle.url))
+      readers.map(r => findWhenReady<Doc>(r.repo, seedHandle.url, 5 * 60_000))
     )
     phases.findAll = performance.now() - tFind0
 
@@ -246,7 +289,7 @@ export const deepHistoryWorkload = (cfg: DeepHistoryConfig): Workload => ({
 
     const tFind0 = performance.now()
     const readerHandles = await Promise.all(
-      readers.map(r => r.repo.find<Doc>(handle.url))
+      readers.map(r => findWhenReady<Doc>(r.repo, handle.url, 5 * 60_000))
     )
     phases.findAll = performance.now() - tFind0
 
@@ -359,10 +402,15 @@ export const partialSyncWorkload = (cfg: PartialSyncConfig): Workload => ({
     const reader1 = startClientNode(
       "reader-cold",
       hubUrl,
-      () => sharedStorage
+      () => sharedStorage,
+      topology.syncMode
     )
     const t1 = performance.now()
-    const handle1 = await reader1.repo.find<Doc>(handle.url)
+    const handle1 = await findWhenReady<Doc>(
+      reader1.repo,
+      handle.url,
+      5 * 60_000
+    )
     await waitForValue(
       () => handle1.doc()?.n,
       v => v === cfg.initialChanges,
@@ -395,10 +443,15 @@ export const partialSyncWorkload = (cfg: PartialSyncConfig): Workload => ({
     const reader2 = startClientNode(
       "reader-warm",
       hubUrl,
-      () => sharedStorage
+      () => sharedStorage,
+      topology.syncMode
     )
     const t2 = performance.now()
-    const handle2 = await reader2.repo.find<Doc>(handle.url)
+    const handle2 = await findWhenReady<Doc>(
+      reader2.repo,
+      handle.url,
+      5 * 60_000
+    )
     const targetN = cfg.initialChanges + cfg.offlineChanges
     await waitForValue(
       () => handle2.doc()?.n,
@@ -492,7 +545,9 @@ export const replayDocumentWorkload = (
     const tProp0 = performance.now()
     const readerHandles: Array<DocHandle<Record<string, unknown>>> =
       await Promise.all(
-        readers.map(r => r.repo.find<Record<string, unknown>>(handle.url))
+        readers.map(r =>
+          findWhenReady<Record<string, unknown>>(r.repo, handle.url, 5 * 60_000)
+        )
       )
     // Convergence: every reader's doc has the same heads as the
     // reference doc. Comparing heads is the only schema-independent

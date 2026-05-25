@@ -13,9 +13,9 @@
   },
   "dependencies": {
     "@automerge/automerge": "3.3.0-fragments.1",
-    "@automerge/automerge-repo": "2.6.0-subduction.20",
-    "@automerge/automerge-repo-network-websocket": "2.6.0-subduction.20",
-    "@automerge/automerge-repo-storage-nodefs": "2.6.0-subduction.20",
+    "@automerge/automerge-repo": "2.6.0-subduction.22",
+    "@automerge/automerge-repo-network-websocket": "2.6.0-subduction.22",
+    "@automerge/automerge-repo-storage-nodefs": "2.6.0-subduction.22",
     "ws": "^8.18.0"
   },
   "devDependencies": {
@@ -26,7 +26,11 @@
   },
   "pnpm": {
     "overrides": {
-      "@automerge/automerge": "3.3.0-fragments.1"
+      "@automerge/automerge": "link:/Users/pvh/dev/automerge/javascript",
+      "@automerge/automerge-subduction": "link:/Users/pvh/dev/subduction/automerge_subduction_wasm",
+      "@automerge/automerge-repo": "link:/Users/pvh/dev/automerge-repo/packages/automerge-repo",
+      "@automerge/automerge-repo-network-websocket": "link:/Users/pvh/dev/automerge-repo/packages/automerge-repo-network-websocket",
+      "@automerge/automerge-repo-storage-nodefs": "link:/Users/pvh/dev/automerge-repo/packages/automerge-repo-storage-nodefs"
     }
   }
 }

@@ -32,6 +32,12 @@ import type { Stats } from "./stats.js"
 interface ScenarioJSON {
   workload: string
   topology: string
+  /**
+   * Optional in older reports; the diff treats a missing syncMode as
+   * "classic" so cross-version diffs against pre-syncMode reports
+   * still pair scenarios correctly.
+   */
+  syncMode?: string
   describe?: Record<string, string | number>
   stats: {
     phases: Record<string, Stats>
@@ -116,13 +122,26 @@ interface Row {
   fmt: (n: number) => string
 }
 
+/**
+ * Treat a missing `syncMode` field as "classic" so reports produced
+ * before the sync-mode split still match scenarios from current
+ * reports. This makes pre-/post-feature diffs work transparently and
+ * means a single-mode (classic-only) run still diffs cleanly against
+ * an older report.
+ */
+const normalizedSyncMode = (s: ScenarioJSON): string => s.syncMode ?? "classic"
+
 const findScenario = (
   report: ReportJSON,
   workload: string,
-  topology: string
+  topology: string,
+  syncMode: string
 ): ScenarioJSON | undefined =>
   report.scenarios.find(
-    s => s.workload === workload && s.topology === topology
+    s =>
+      s.workload === workload &&
+      s.topology === topology &&
+      normalizedSyncMode(s) === syncMode
   )
 
 const diffMetric = (
@@ -160,12 +179,15 @@ const diffMetric = (
   }
 }
 
+const scenarioLabelFor = (s: ScenarioJSON): string =>
+  `${s.workload} × ${s.topology} × ${normalizedSyncMode(s)}`
+
 const diffScenario = (
   base: ScenarioJSON,
   cand: ScenarioJSON,
   threshold: number
 ): Row[] => {
-  const scenarioLabel = `${base.workload} × ${base.topology}`
+  const scenarioLabel = scenarioLabelFor(base)
   const rows: Row[] = []
 
   // Phase timings (intersection of phase keys).
@@ -436,19 +458,22 @@ const main = async (argv: string[]): Promise<void> => {
 
   // Iterate scenarios in the union of both reports. Scenarios missing
   // on either side print a note.
+  const scenarioKey = (s: ScenarioJSON): string =>
+    `${s.workload}|${s.topology}|${normalizedSyncMode(s)}`
+
   const seen = new Set<string>()
   for (const baseScenario of base.scenarios) {
-    const key = `${baseScenario.workload}|${baseScenario.topology}`
-    seen.add(key)
+    seen.add(scenarioKey(baseScenario))
     const candScenario = findScenario(
       cand,
       baseScenario.workload,
-      baseScenario.topology
+      baseScenario.topology,
+      normalizedSyncMode(baseScenario)
     )
     if (!candScenario) {
       // eslint-disable-next-line no-console
       console.log(
-        `\n--- ${baseScenario.workload} × ${baseScenario.topology}: present in baseline only`
+        `\n--- ${scenarioLabelFor(baseScenario)}: present in baseline only`
       )
       continue
     }
@@ -460,7 +485,7 @@ const main = async (argv: string[]): Promise<void> => {
     // eslint-disable-next-line no-console
     console.log(
       renderScenarioDiff(
-        `${baseScenario.workload} × ${baseScenario.topology}`,
+        scenarioLabelFor(baseScenario),
         rows,
         baseLabel,
         candLabel
@@ -468,11 +493,10 @@ const main = async (argv: string[]): Promise<void> => {
     )
   }
   for (const candScenario of cand.scenarios) {
-    const key = `${candScenario.workload}|${candScenario.topology}`
-    if (seen.has(key)) continue
+    if (seen.has(scenarioKey(candScenario))) continue
     // eslint-disable-next-line no-console
     console.log(
-      `\n--- ${candScenario.workload} × ${candScenario.topology}: present in candidate only`
+      `\n--- ${scenarioLabelFor(candScenario)}: present in candidate only`
     )
   }
 

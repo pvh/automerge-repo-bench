@@ -25,6 +25,7 @@ import { aggregateBy, computeStats, type Stats } from "./stats.js"
 import {
   TOPOLOGY_BUILDERS,
   type Node,
+  type SyncMode,
   type Topology,
   type TopologyConfig,
   type TopologyName,
@@ -59,6 +60,7 @@ export interface NodeStorageMeasurement {
 export interface IterationMeasurement {
   workload: string
   topology: TopologyName
+  syncMode: SyncMode
   iteration: number
   /** Total wall-clock from topology-build to teardown trigger, ms. */
   wallClockMs: number
@@ -81,6 +83,7 @@ export interface IterationMeasurement {
 export interface ScenarioReport {
   workload: string
   topology: TopologyName
+  syncMode: SyncMode
   describe?: Record<string, string | number>
   iterations: IterationMeasurement[]
   /** Stats over phase timings (ms), keyed by phase name. */
@@ -144,6 +147,13 @@ export interface MatrixReport {
 export interface ScenarioSpec {
   workload: Workload
   topology: TopologyName
+  /**
+   * Which sync engine to wire up. The harness passes this through to
+   * the topology builder; aggregated reports tag each scenario with
+   * it so cross-mode comparisons stay unambiguous.
+   * Defaults to `classic` when omitted.
+   */
+  syncMode?: SyncMode
   topologyConfig?: TopologyConfig
 }
 
@@ -171,6 +181,18 @@ export interface HarnessConfig {
 
 const DEFAULT_TIMEOUT_MS = 30 * 60_000
 
+/**
+ * Per-stage debug logger gated on `BENCH_DEBUG_HARNESS`. Cheap when
+ * off. Flip the env var when a scenario appears hung to see which
+ * stage (build / settle / workload / drain / flush / teardown) is
+ * blocked.
+ */
+const dbg = (msg: string) => {
+  if (process.env.BENCH_DEBUG_HARNESS)
+    // eslint-disable-next-line no-console
+    console.error(`[harness ${performance.now().toFixed(0)}ms] ${msg}`)
+}
+
 const runOnce = async (
   spec: ScenarioSpec,
   iteration: number,
@@ -179,15 +201,29 @@ const runOnce = async (
   const build = TOPOLOGY_BUILDERS[spec.topology]
   if (!build) throw new Error(`unknown topology: ${spec.topology}`)
 
+  const syncMode = spec.syncMode ?? "classic"
+  dbg(
+    `runOnce start ${spec.workload.name}/${spec.topology}/${syncMode} iter=${iteration}`
+  )
   const memBefore = sampleMem()
   const tBuild0 = performance.now()
-  const topology: Topology = await build(spec.topologyConfig ?? {})
+  const topology: Topology = await build({
+    ...(spec.topologyConfig ?? {}),
+    syncMode,
+  })
+  dbg(`topology built`)
   let extra: Node[] = []
 
   try {
     // Let connections settle before we start the clock so workload
     // phases reflect steady-state behavior rather than handshake cost.
-    await pause(300)
+    // Subduction's handshake + initial session bring-up needs more
+    // headroom than classic's sync message exchange — classic was
+    // fine at 300ms, subduction wants closer to 1.5s on a star/line
+    // topology before all peers have completed their handshakes and
+    // are ready to route document subscriptions.
+    await pause(syncMode === "subduction" ? 1500 : 300)
+    dbg(`settle pause complete; invoking workload`)
 
     const workPromise = spec.workload.run(topology)
     const timeoutHandle: { id?: NodeJS.Timeout } = {}
@@ -208,9 +244,11 @@ const runOnce = async (
     ])
     if (timeoutHandle.id) clearTimeout(timeoutHandle.id)
     extra = workloadExtras
+    dbg(`workload done; phases=${JSON.stringify(result.phases)}`)
 
     // Let trailing acks / saves drain before sampling memory.
     await pause(200)
+    dbg(`drain pause complete; flushing all repos`)
 
     // Drain every repo's pending saves + (subduction) compaction so
     // the storage measurement reflects steady-state footprint rather
@@ -227,6 +265,7 @@ const runOnce = async (
         .map(n => n.repo),
     ]
     await Promise.allSettled(reposToFlush.map(r => r.flush()))
+    dbg(`flushes complete`)
 
     const memAfter = sampleMem()
     const tEnd = performance.now()
@@ -300,6 +339,7 @@ const runOnce = async (
     return {
       workload: spec.workload.name,
       topology: spec.topology,
+      syncMode,
       iteration,
       wallClockMs: tEnd - tBuild0,
       result,
@@ -310,10 +350,13 @@ const runOnce = async (
       nodeStorage: allRepos,
     }
   } finally {
+    dbg(`finally: closing extras (${extra.length})`)
     if (extra.length > 0) {
       await Promise.all(extra.map(n => n.close()))
     }
+    dbg(`finally: closing topology`)
     await topology.close()
+    dbg(`finally: topology closed`)
   }
 }
 
@@ -358,6 +401,7 @@ const aggregate = (
   return {
     workload: spec.workload.name,
     topology: spec.topology,
+    syncMode: spec.syncMode ?? "classic",
     describe: spec.workload.describe?.(),
     iterations,
     phaseStats,

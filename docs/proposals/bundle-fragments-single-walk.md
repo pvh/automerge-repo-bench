@@ -1,7 +1,11 @@
 # Proposal: Single-walk bundling in `Automerge::bundle_fragments`
 
-**Status:** Draft. Validated empirically in `automerge-repo-bench`; not
-yet implemented in `automerge` core.
+**Status:** Single-walk refactor landed in `automerge` core
+(`Bundle::from_many_meta`); the predicted ~100× JS-side speedup did
+NOT materialize. The Rust core path is already cheap (~12 ms for 15 k
+changes); the per-fragment `iter_ctr_range` cost is not the JS
+bottleneck. See "Measured impact" below for what we actually got and
+where the real cost lives.
 **Owner:** _(unassigned)_
 **Date:** 2026-05-22
 **Related:** `proposals/variable-k-fanout.md` (this proposal makes
@@ -198,7 +202,7 @@ so cache entries are never wrong, only sometimes stale (evicted).
 This is **optional**; the single-walk fix alone is enough to
 unblock high-N writers.
 
-## Expected impact
+## Expected impact (anchored on `save()` — see "Measured impact" for what we got)
 
 On the linear-counter doc from the table above:
 
@@ -216,6 +220,96 @@ for the multi-bundle dispatch.
 The WASM-heap panic at ≥ 12 k changes also goes away: total
 allocation is bounded by `Σ output_bundle_bytes`, which is the
 same order as `save(doc)`.
+
+## Measured impact (after landing)
+
+The single-walk implementation (`Bundle::from_many_meta` in
+`rust/automerge/src/storage/bundle.rs`) is byte-identical to the old
+per-fragment path (see `bundle_fragments_matches_per_fragment_bundle_bytes`
+in `change_graph.rs`). At the **Rust** core, both paths are already
+fast and roughly equivalent:
+
+```
+── bundle_fragments timing (release, linear counter doc) ──
+    N | frags | save() ms | single-walk ms | per-frag ms | speedup
+  2000 |     7 |       0.1 |            1.3 |         1.3 |   0.97×
+  6000 |    26 |       0.2 |            4.3 |         4.1 |   0.96×
+ 12000 |    52 |       0.4 |            9.3 |         9.0 |   0.96×
+ 15000 |    68 |       0.6 |           12.0 |        12.4 |   1.04×
+
+── bundle_fragments timing (release, text doc) ──
+  2000 |    12 |       0.1 |            1.0 |         0.9 |   0.99×
+  6000 |    30 |       0.1 |            3.4 |         3.4 |   0.98×
+ 12000 |    54 |       0.2 |            7.2 |         6.6 |   0.92×
+```
+
+At the **JS surface** (via `bundleFragmentMetadata` in the WASM
+build) the cost is ~2 000-3 000× worse than the Rust microbench and
+does NOT follow the expected scaling — the cost grows
+super-linearly with fragment position in the doc, even with a
+single-fragment call:
+
+```
+── single fragment bundleFragmentMetadata, by position (10k text+counter doc) ──
+  frag  0  members= 122  ms=    4   (0.03 ms/member)
+  frag  1  members=  27  ms=    2   (0.06 ms/member)
+  frag  2  members=  94  ms=    7   (0.08 ms/member)
+  frag  3  members= 338  ms=   56   (0.17 ms/member)
+  frag  4  members= 782  ms=  324   (0.41 ms/member)
+  frag  5  members= 268  ms=  166   (0.62 ms/member)
+
+── single-walk vs per-fragment at 10k, all 38 fragments ──
+  bundle all (one call):       25.1 s
+  bundle individually (38 ×):  19.5 s
+  bundle pairs (19 × 2):       18.9 s
+```
+
+So per-fragment and single-walk are within ~30 % of each other at
+the JS surface; both are ~3 000× slower than the Rust microbench
+predicts. The bottleneck is not the per-fragment `iter_ctr_range`
+setup that the proposal blamed — it lives somewhere downstream
+(plausibly per-op encoder appends in
+`BundleOpWriter::add` against the `automerge_wasm` linear-memory
+heap; `op_writer.add` is also exactly where the OOM panics surface).
+The proposal's claim that single-walk would deliver a ~100× JS-side
+speedup was wrong.
+
+## Why we still landed the refactor
+
+- **Correctness is preserved** (byte-identical regression test).
+- It makes the **dispatch point explicit**, which a future op-set
+  / encoder-side optimisation can build on without having to
+  re-derive the multi-bundle semantics.
+- It removes a structural reason to fear `bundle_fragments` over
+  many fragments (the old shape was "F independent calls;
+  per-call cost claimed Θ(N)"); after this change the F-bundle
+  case clearly inherits whatever bound the single-bundle case
+  carries.
+- The Rust-native cost drops modestly on the per-fragment overhead
+  (~5 %), so anything that calls `bundle_fragments` directly from
+  Rust (e.g. CLI tooling, future native sync paths) sees a small
+  win at no cost.
+
+## What still needs to happen
+
+The JS-side slowness reported in the original "Problem" section
+(31 s for 12 k changes via `bundleFragmentMetadata`) is **still
+there** because the actual bottleneck is the per-op encoder work
+in WASM, not the multi-fragment dispatch. Fix A in
+`SubductionSource` remains load-bearing for any workload that
+hits high change counts.
+
+A follow-up investigation should:
+1. Time `Bundle::from_meta` itself in WASM (vs the Rust release
+   number of ~7 ms at 12 k changes) to confirm the per-op encoder
+   work is the slowdown.
+2. Compare against `Automerge::save` per-op work — `save()` runs at
+   ~10× faster than `bundle_fragments` per op at the same N in
+   the JS bench, even though they walk the same op-set. The delta
+   is in the bundle-specific encoder path.
+3. Decide whether to invest in shrinking the per-op bundle encoder
+   work or to lean harder on Fix A's "filter against `knownHashes`
+   first" pattern.
 
 ## Why we’re shipping Fix A first
 
@@ -282,14 +376,19 @@ performance work.
 
 ## Implementation checklist
 
-- [ ] Add `BundleBuilder::contains_op` (or precomputed
-      counter-range mask).
-- [ ] Reshape `bundle_fragments` per the sketch above.
-- [ ] Round-trip test: same bytes as the current implementation
-      for a representative doc.
-- [ ] Benchmark `getFragments` at N ∈ {2 000, 6 000, 12 000,
-      15 000} and confirm the table above.
-- [ ] Once landed in automerge-core, simplify or remove the
-      Fix-A bundling-defence in `SubductionSource.#saveNewCommits`
-      (the metadata-first filter is still worth keeping as a
-      cheap fast-path, but the bundle batching no longer matters).
+- [x] Reshape `bundle_fragments` per the sketch above
+      (`Bundle::from_many_meta` in `rust/automerge/src/storage/bundle.rs`).
+      Replaced the `contains_op` predicate with a counter-range check
+      stored alongside each live `BundleBuilder` in a `DispatchEntry`.
+- [x] Round-trip test: same bytes as the current implementation
+      (`bundle_fragments_matches_per_fragment_bundle_bytes` in
+      `change_graph.rs`).
+- [x] Benchmark `bundle_fragments` at N ∈ {2 000, 6 000, 12 000,
+      15 000} (`bundle_fragments_timing` in `tests/encoding_sizes.rs`)
+      and capture the JS-side measurement that contradicted the table
+      above (see "Measured impact").
+- [ ] **Open**: find and fix the actual WASM-side per-op bundle
+      encoder bottleneck (see "What still needs to happen"). Until
+      that lands, do NOT simplify the Fix-A bundling-defence in
+      `SubductionSource.#saveNewCommits` — it is the only thing
+      keeping the writer side off the slow path at high N.

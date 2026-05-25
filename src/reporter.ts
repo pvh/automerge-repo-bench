@@ -48,7 +48,7 @@ export const renderScenario = (s: ScenarioReport): string => {
   const n = s.iterations.length
   lines.push(``)
   lines.push(
-    `═══ ${s.workload} × ${s.topology}   ` +
+    `═══ ${s.workload} × ${s.topology} × ${s.syncMode}   ` +
       `(n=${n} iter${n === 1 ? "" : "s"})`
   )
   if (s.describe && Object.keys(s.describe).length > 0) {
@@ -172,6 +172,7 @@ export const reportToJson = (r: MatrixReport): unknown => {
     scenarios: r.scenarios.map(s => ({
       workload: s.workload,
       topology: s.topology,
+      syncMode: s.syncMode,
       describe: s.describe ?? {},
       stats: {
         phases: s.phaseStats,
@@ -196,6 +197,7 @@ export const reportToJson = (r: MatrixReport): unknown => {
       },
       iterations: s.iterations.map(it => ({
         iteration: it.iteration,
+        syncMode: it.syncMode,
         wallClockMs: it.wallClockMs,
         phases: it.result.phases,
         notes: it.result.notes,

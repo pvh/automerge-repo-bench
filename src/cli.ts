@@ -56,7 +56,7 @@ import {
   wideCollabWorkload,
   type Workload,
 } from "./workloads.js"
-import type { TopologyConfig, TopologyName } from "./topologies.js"
+import type { SyncMode, TopologyConfig, TopologyName } from "./topologies.js"
 
 // ── Arg parsing ────────────────────────────────────────────────────────
 
@@ -65,6 +65,14 @@ interface ParsedArgs {
   warmup: number
   workloads: Set<string>
   topologies: TopologyName[]
+  /**
+   * Sync engines to exercise. May be `null` to mean "auto" — use both
+   * classic and subduction when the linked `automerge-repo` exports
+   * `initSubduction`, classic-only otherwise. An explicit value forces
+   * the listed modes and errors out if any of them can't be honored
+   * by the linked package.
+   */
+  syncModes: SyncMode[] | null
   documents: string[]
   noSynthetic: boolean
   reportJson: string | null
@@ -100,6 +108,7 @@ const ALL_WORKLOADS = [
   "partialSync",
 ] as const
 const ALL_TOPOLOGIES: TopologyName[] = ["direct", "star", "line"]
+const ALL_SYNC_MODES: SyncMode[] = ["classic", "subduction"]
 
 const parseCli = (argv: string[]): ParsedArgs => {
   const { values } = parseArgs({
@@ -109,6 +118,7 @@ const parseCli = (argv: string[]): ParsedArgs => {
       warmup: { type: "string" },
       workloads: { type: "string" },
       topologies: { type: "string" },
+      "sync-modes": { type: "string" },
       document: { type: "string", multiple: true },
       "no-synthetic": { type: "boolean" },
       "report-json": { type: "string" },
@@ -155,6 +165,26 @@ const parseCli = (argv: string[]): ParsedArgs => {
           .filter(t => ALL_TOPOLOGIES.includes(t))
       : ALL_TOPOLOGIES) as TopologyName[]
 
+  const syncModesRaw =
+    (values["sync-modes"] as string | undefined) ?? process.env.BENCH_SYNC_MODES
+  let syncModes: SyncMode[] | null
+  if (syncModesRaw) {
+    const parsed = syncModesRaw
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean)
+    for (const m of parsed) {
+      if (!ALL_SYNC_MODES.includes(m as SyncMode)) {
+        throw new Error(
+          `unknown --sync-modes value: '${m}' (allowed: ${ALL_SYNC_MODES.join(", ")})`
+        )
+      }
+    }
+    syncModes = parsed as SyncMode[]
+  } else {
+    syncModes = null
+  }
+
   const docs =
     (values.document as string[] | undefined) ??
     (process.env.BENCH_DOCUMENTS
@@ -172,6 +202,7 @@ const parseCli = (argv: string[]): ParsedArgs => {
     warmup: parseIntEnv("BENCH_WARMUP", 1, values.warmup as string | undefined),
     workloads,
     topologies,
+    syncModes,
     documents: docs,
     noSynthetic:
       (values["no-synthetic"] as boolean | undefined) ??
@@ -239,6 +270,7 @@ const printHelp = (): void => {
       `  pnpm bench [--iterations N] [--warmup N] [--tag <label>]`,
       `             [--workloads bigCommit,wideCollab,deepHistory]`,
       `             [--topologies direct,star,line]`,
+      `             [--sync-modes classic,subduction]`,
       `             [--document path/to/doc.am]+`,
       `             [--no-synthetic]`,
       `             [--report-json results.json]`,
@@ -255,6 +287,15 @@ const printHelp = (): void => {
       `topology sizing:`,
       `  --star-readers N     readers in star (default 5)`,
       `  --line-relays N      relays in line (default 3)`,
+      ``,
+      `sync engine selection:`,
+      `  --sync-modes classic,subduction`,
+      `      Which sync engine(s) to drive each scenario through.`,
+      `      Default: 'classic,subduction' when the linked automerge-repo`,
+      `      exports initSubduction (subduction-line releases), 'classic'`,
+      `      otherwise. Each scenario is run once per selected mode, and`,
+      `      JSON reports tag every scenario with its mode for cross-mode`,
+      `      diffs.`,
       ``,
       `comparing versions:`,
       `  pnpm install @automerge/automerge-repo@X.Y.Z`,
@@ -361,7 +402,10 @@ const resolveRepoVersion = async (): Promise<string | undefined> => {
 
 // ── Scenario assembly ──────────────────────────────────────────────────
 
-const buildSyntheticScenarios = (args: ParsedArgs): ScenarioSpec[] => {
+const buildSyntheticScenarios = (
+  args: ParsedArgs,
+  syncModes: SyncMode[]
+): ScenarioSpec[] => {
   if (args.noSynthetic) return []
 
   const workloads: Workload[] = []
@@ -393,16 +437,30 @@ const buildSyntheticScenarios = (args: ParsedArgs): ScenarioSpec[] => {
     lineRelays: args.lineRelays,
   }
 
+  // Group by sync-mode on the outside so the run log reads as
+  // "all classic scenarios, then all subduction scenarios" rather
+  // than interleaving — easier to scan when looking for protocol
+  // anomalies, and the per-iteration warmups stay co-located.
   const out: ScenarioSpec[] = []
-  for (const w of workloads) {
-    for (const t of args.topologies) {
-      out.push({ workload: w, topology: t, topologyConfig: topoCfg })
+  for (const syncMode of syncModes) {
+    for (const w of workloads) {
+      for (const t of args.topologies) {
+        out.push({
+          workload: w,
+          topology: t,
+          syncMode,
+          topologyConfig: topoCfg,
+        })
+      }
     }
   }
   return out
 }
 
-const buildDocumentScenarios = (args: ParsedArgs): ScenarioSpec[] => {
+const buildDocumentScenarios = (
+  args: ParsedArgs,
+  syncModes: SyncMode[]
+): ScenarioSpec[] => {
   if (args.documents.length === 0) return []
 
   const fileCache = new Map<string, Uint8Array>()
@@ -412,14 +470,21 @@ const buildDocumentScenarios = (args: ParsedArgs): ScenarioSpec[] => {
   }
 
   const out: ScenarioSpec[] = []
-  for (const docPath of args.documents) {
-    const workload = replayDocumentWorkload({
-      path: docPath,
-      followUpEdits: args.followUpEdits,
-      cache: fileCache,
-    })
-    for (const t of args.topologies) {
-      out.push({ workload, topology: t, topologyConfig: topoCfg })
+  for (const syncMode of syncModes) {
+    for (const docPath of args.documents) {
+      const workload = replayDocumentWorkload({
+        path: docPath,
+        followUpEdits: args.followUpEdits,
+        cache: fileCache,
+      })
+      for (const t of args.topologies) {
+        out.push({
+          workload,
+          topology: t,
+          syncMode,
+          topologyConfig: topoCfg,
+        })
+      }
     }
   }
   return out
@@ -466,13 +531,36 @@ export const main = async (argv: string[]): Promise<void> => {
   const maybeInitSubduction = (
     automergeRepoApi as { initSubduction?: () => Promise<void> }
   ).initSubduction
-  if (typeof maybeInitSubduction === "function") {
-    await maybeInitSubduction()
+  const subductionAvailable = typeof maybeInitSubduction === "function"
+  if (subductionAvailable) {
+    await maybeInitSubduction!()
   }
 
+  // Resolve sync-mode selection:
+  //   - no flag → both modes when available, classic otherwise
+  //   - explicit flag → honor verbatim, but error on subduction
+  //     against a pre-subduction release so the user notices rather
+  //     than silently getting empty results.
+  let syncModes: SyncMode[]
+  if (args.syncModes === null) {
+    syncModes = subductionAvailable ? ["classic", "subduction"] : ["classic"]
+  } else {
+    syncModes = args.syncModes
+    if (!subductionAvailable && syncModes.includes("subduction")) {
+      console.error(
+        `error: --sync-modes includes 'subduction' but the linked ` +
+          `@automerge/automerge-repo (v${automergeRepoVersion ?? "unknown"}) ` +
+          `does not export initSubduction. Use a subduction-line release ` +
+          `or drop 'subduction' from --sync-modes.`
+      )
+      process.exit(2)
+    }
+  }
+  console.log(`# sync-modes: ${syncModes.join(", ")}`)
+
   const scenarios = [
-    ...buildSyntheticScenarios(args),
-    ...buildDocumentScenarios(args),
+    ...buildSyntheticScenarios(args, syncModes),
+    ...buildDocumentScenarios(args, syncModes),
   ]
 
   if (scenarios.length === 0) {
@@ -517,8 +605,14 @@ export const main = async (argv: string[]): Promise<void> => {
 }
 
 // This file IS the CLI entry point — vite-node runs the top-level
-// module body, so unconditionally invoke main().
-main(process.argv.slice(2)).catch(err => {
-  console.error(err)
-  process.exit(1)
-})
+// module body, so unconditionally invoke main(). Force-exit on
+// success because subduction's heal-sync timers (per-doc backoff
+// schedules) keep the event loop alive long after the bench is done;
+// without an explicit exit, the process appears to hang at the
+// prompt despite having printed every measurement.
+main(process.argv.slice(2))
+  .then(() => process.exit(0))
+  .catch(err => {
+    console.error(err)
+    process.exit(1)
+  })
